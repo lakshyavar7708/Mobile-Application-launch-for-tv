@@ -28,8 +28,6 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # GitHub's ubuntu-latest runner already includes Android command-line tools.
-      # Avoid setup-android action package parsing; quote each SDK package ID.
       - name: Verify Android SDK tools
         shell: bash
         run: |
@@ -55,19 +53,48 @@ jobs:
           "$SDKMANAGER" --install 'platforms;android-35'
           "$SDKMANAGER" --install 'build-tools;35.0.0'
 
+      - name: Locate Android project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS_FILE="$(find . -type f -name settings.gradle -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            SETTINGS_FILE="$(find . -type f -name settings.gradle.kts -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
+          fi
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::No settings.gradle or settings.gradle.kts found. Upload the complete Android Studio project, including settings.gradle, root build.gradle, gradle.properties, and the app/ folder."
+            echo "Repository files at root:"
+            ls -la
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          if [ "$PROJECT_DIR" = "." ]; then PROJECT_DIR=""; fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found Android project in: ${PROJECT_DIR:-repository root}"
+          test -f "${PROJECT_DIR:+$PROJECT_DIR/}app/build.gradle" || test -f "${PROJECT_DIR:+$PROJECT_DIR/}app/build.gradle.kts"
+
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
 
       - name: Build debug APK
-        run: gradle --no-daemon assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$PROJECT_DIR" ]; then
+            gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
+          else
+            gradle --no-daemon assembleDebug
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: TV-Mobile-Launcher-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR != '' && format('{0}/app/build/outputs/apk/debug/app-debug.apk', env.PROJECT_DIR) || 'app/build/outputs/apk/debug/app-debug.apk' }}
           if-no-files-found: error
           retention-days: 14
           
