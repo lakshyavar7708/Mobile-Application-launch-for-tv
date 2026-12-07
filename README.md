@@ -1,1 +1,0 @@
-# Mobile-Application-launch-for-tv
