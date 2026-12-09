@@ -14,6 +14,9 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -25,68 +28,69 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Locate Android SDK manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER=""
+          for candidate in \
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/15.0/bin/sdkmanager" \
+            "$ANDROID_HOME/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -perm -u+x -print -quit 2>/dev/null || true)"
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android SDK manager was not found under $ANDROID_HOME."
+            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager -print 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "Using SDK manager: $SDKMANAGER"
+          "$SDKMANAGER" --version
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses
+          LICENSE_STATUS=$?
+          set -o pipefail
+          if [ "$LICENSE_STATUS" -ne 0 ]; then
+            echo "License command returned $LICENSE_STATUS; continuing to package installation."
+          fi
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$SDKMANAGER" --install 'platforms;android-35' 'build-tools;35.0.0'
 
       - name: Find or extract Android project
         shell: bash
         run: |
           set -euo pipefail
 
-          # If Gradle files are already checked into the repository, build there.
+          # Use a Gradle project committed directly to the repository when present.
           if [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
             PROJECT_DIR="."
             echo "Found Gradle project in repository root."
           else
-            # Accept the actual updated ZIP name and other ZIP names at repository root.
-            ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' ! -name '*-workflow-only.zip' -print | sort | head -n 1)"
+            # Accept the updated ZIP filename and any other ZIP in the repository root.
+            ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -print | sort | head -n 1)"
             if [ -z "$ZIP_FILE" ]; then
-              echo "::error::No Gradle project found and no ZIP file exists at repository root."
-              echo "Upload the project ZIP to the repository root, or commit the extracted Gradle project files."
+              echo "::error::No Gradle project or project ZIP found in repository root."
               ls -la
               exit 1
             fi
 
-            echo "Extracting: $ZIP_FILE"
-            mkdir -p ./android-project
-            unzip -o "$ZIP_FILE" -d ./android-project
-
-            SETTINGS_FILE="$(find ./android-project -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
-            if [ -z "$SETTINGS_FILE" ]; then
-              echo "::error::The ZIP was extracted, but no settings.gradle or settings.gradle.kts was found."
-              find ./android-project -maxdepth 5 -type f | sort | head -120
-              exit 1
-            fi
-            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          fi
-
-          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::The app module Gradle file was not found in $PROJECT_DIR."
-            exit 1
-          fi
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Building project from: $PROJECT_DIR"
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          yes | sdkmanager --licenses || true
-          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
-
-      - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.7"
-
-      - name: Build debug APK
-        run: gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: TV-Mobile-Launcher-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+            echo "Extracting project archive: $ZIP_FILE"
