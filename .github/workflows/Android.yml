@@ -14,9 +14,6 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -32,47 +29,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER=""
-          for candidate in \
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager" \
-            "$ANDROID_HOME/cmdline-tools/15.0/bin/sdkmanager" \
-            "$ANDROID_HOME/tools/bin/sdkmanager"; do
-            if [ -x "$candidate" ]; then
-              SDKMANAGER="$candidate"
-              break
-            fi
-          done
-
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
           if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -perm -u+x -print -quit 2>/dev/null || true)"
-          fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Android SDK manager was not found under $ANDROID_HOME."
-            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager -print 2>/dev/null || true
+            echo "::error::sdkmanager was not found under $SDK_ROOT/cmdline-tools."
             exit 1
           fi
-
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "Using SDK manager: $SDKMANAGER"
-          "$SDKMANAGER" --version
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "Using $SDKMANAGER"
 
-      - name: Accept Android SDK licenses
-        shell: bash
-        run: |
-          set +o pipefail
-          yes | "$SDKMANAGER" --licenses
-          LICENSE_STATUS=$?
-          set -o pipefail
-          if [ "$LICENSE_STATUS" -ne 0 ]; then
-            echo "License command returned $LICENSE_STATUS; continuing to package installation."
-          fi
-
-      - name: Install Android SDK packages
+      - name: Accept Android SDK licenses and install packages
         shell: bash
         run: |
           set -euo pipefail
+          yes | "$SDKMANAGER" --licenses || true
           "$SDKMANAGER" --install 'platforms;android-35' 'build-tools;35.0.0'
 
       - name: Find or extract Android project
@@ -80,17 +52,61 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Use a Gradle project committed directly to the repository when present.
-          if [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
+          PROJECT_DIR=""
+
+          # Option 1: Gradle project is committed directly at repository root.
+          if [ -f "./settings.gradle" ] || [ -f "./settings.gradle.kts" ]; then
             PROJECT_DIR="."
             echo "Found Gradle project in repository root."
           else
-            # Accept the updated ZIP filename and any other ZIP in the repository root.
+            # Option 2: Extract a ZIP file stored at repository root.
             ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -print | sort | head -n 1)"
+
             if [ -z "$ZIP_FILE" ]; then
-              echo "::error::No Gradle project or project ZIP found in repository root."
+              echo "::error::No Gradle project or ZIP file found at repository root."
               ls -la
               exit 1
             fi
 
             echo "Extracting project archive: $ZIP_FILE"
+            mkdir -p ./android-project
+            unzip -o "$ZIP_FILE" -d ./android-project
+
+            SETTINGS_FILE="$(find ./android-project -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
+
+            if [ -z "$SETTINGS_FILE" ]; then
+              echo "::error::The ZIP was extracted, but no settings.gradle or settings.gradle.kts was found."
+              find ./android-project -maxdepth 5 -type f | sort | head -100
+              exit 1
+            fi
+
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          fi
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "::error::The app module Gradle file was not found in $PROJECT_DIR."
+            find "$PROJECT_DIR" -maxdepth 3 -type f | sort | head -100
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Building from: $PROJECT_DIR"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TV-Mobile-Launcher-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
